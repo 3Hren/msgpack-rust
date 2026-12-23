@@ -476,7 +476,23 @@ impl<'a, W: Write + 'a, C: SerializerConfig> SerializeStructVariant for Compound
 #[derive(Debug)]
 struct UnknownLengthCompound {
     se: Serializer<Vec<u8>, DefaultConfig>,
-    elem_count: u32,
+    elem_count: u64,
+}
+
+impl UnknownLengthCompound {
+    fn serialize_checked<T: ?Sized + Serialize>(
+        &mut self,
+        value: &T,
+        max_elems: u64,
+        overflow_msg: &'static str,
+    ) -> Result<(), Error> {
+        if self.elem_count >= max_elems {
+            return Err(Error::InvalidDataModel(overflow_msg));
+        }
+        value.serialize(&mut self.se)?;
+        self.elem_count += 1;
+        Ok(())
+    }
 }
 
 impl<W, C: SerializerConfig> From<&Serializer<W, C>> for UnknownLengthCompound {
@@ -522,17 +538,19 @@ impl<'a, W: Write + 'a, C: SerializerConfig> SerializeSeq for MaybeUnknownLength
     fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
         match self.compound.as_mut() {
             None => value.serialize(&mut *self.se),
-            Some(buf) => {
-                value.serialize(&mut buf.se)?;
-                buf.elem_count += 1;
-                Ok(())
-            },
+            Some(buf) => buf.serialize_checked(
+                value,
+                u64::from(u32::MAX),
+                "sequence length exceeds u32::MAX",
+            ),
         }
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
         if let Some(compound) = self.compound {
-            encode::write_array_len(&mut self.se.wr, compound.elem_count)?;
+            let len = u32::try_from(compound.elem_count)
+                .map_err(|_| Error::InvalidDataModel("sequence length exceeds u32::MAX"))?;
+            encode::write_array_len(&mut self.se.wr, len)?;
             self.se.wr.write_all(&compound.se.into_inner())
                 .map_err(ValueWriteError::InvalidDataWrite)?;
         }
@@ -545,16 +563,32 @@ impl<'a, W: Write + 'a, C: SerializerConfig> SerializeMap for MaybeUnknownLength
     type Ok = ();
 
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
-        <Self as SerializeSeq>::serialize_element(self, key)
+        match self.compound.as_mut() {
+            None => key.serialize(&mut *self.se),
+            Some(buf) => buf.serialize_checked(
+                key,
+                u64::from(u32::MAX) * 2,
+                "map length exceeds u32::MAX",
+            ),
+        }
     }
 
     fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        <Self as SerializeSeq>::serialize_element(self, value)
+        match self.compound.as_mut() {
+            None => value.serialize(&mut *self.se),
+            Some(buf) => buf.serialize_checked(
+                value,
+                u64::from(u32::MAX) * 2,
+                "map length exceeds u32::MAX",
+            ),
+        }
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
         if let Some(compound) = self.compound {
-            encode::write_map_len(&mut self.se.wr, compound.elem_count / 2)?;
+            let len = u32::try_from(compound.elem_count / 2)
+                .map_err(|_| Error::InvalidDataModel("map length exceeds u32::MAX"))?;
+            encode::write_map_len(&mut self.se.wr, len)?;
             self.se.wr.write_all(&compound.se.into_inner())
                 .map_err(ValueWriteError::InvalidDataWrite)?;
         }
@@ -1268,5 +1302,88 @@ impl Write for FallibleWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_len_map_exceeding_u32_elem_count_does_not_overflow() {
+        let mut out = Vec::new();
+        let mut se = Serializer::new(&mut out);
+        let mut compound = UnknownLengthCompound::from(&se);
+        compound.elem_count = u64::from(u32::MAX) - 1;
+        let mut map = MaybeUnknownLengthCompound {
+            se: &mut se,
+            compound: Some(compound),
+        };
+
+        SerializeMap::serialize_key(&mut map, &1u8).unwrap();
+        SerializeMap::serialize_value(&mut map, &2u8).unwrap();
+        assert_eq!(map.compound.as_ref().unwrap().elem_count, u64::from(u32::MAX) + 1);
+
+        SerializeMap::end(map).unwrap();
+        assert_eq!(out, [0xdf, 0x80, 0x00, 0x00, 0x00, 0x01, 0x02]);
+    }
+
+    #[test]
+    fn unknown_len_seq_at_u32_max_returns_error() {
+        let mut out = Vec::new();
+        let mut se = Serializer::new(&mut out);
+        let mut compound = UnknownLengthCompound::from(&se);
+        compound.elem_count = u64::from(u32::MAX);
+        let mut seq = MaybeUnknownLengthCompound {
+            se: &mut se,
+            compound: Some(compound),
+        };
+
+        assert!(matches!(
+            SerializeSeq::serialize_element(&mut seq, &0u8),
+            Err(Error::InvalidDataModel("sequence length exceeds u32::MAX"))
+        ));
+    }
+
+    #[test]
+    fn unknown_len_map_at_u32_max_returns_error() {
+        let mut out = Vec::new();
+        let mut se = Serializer::new(&mut out);
+        let mut compound = UnknownLengthCompound::from(&se);
+        compound.elem_count = u64::from(u32::MAX) * 2;
+        let mut map = MaybeUnknownLengthCompound {
+            se: &mut se,
+            compound: Some(compound),
+        };
+
+        assert!(matches!(
+            SerializeMap::serialize_key(&mut map, &0u8),
+            Err(Error::InvalidDataModel("map length exceeds u32::MAX"))
+        ));
+    }
+
+    #[test]
+    fn unknown_len_seq_and_map_normal() {
+        let mut seq_out = Vec::new();
+        let mut se = Serializer::new(&mut seq_out);
+        let mut seq = MaybeUnknownLengthCompound {
+            compound: Some(UnknownLengthCompound::from(&se)),
+            se: &mut se,
+        };
+        SerializeSeq::serialize_element(&mut seq, &1u8).unwrap();
+        SerializeSeq::serialize_element(&mut seq, &2u8).unwrap();
+        SerializeSeq::end(seq).unwrap();
+        assert_eq!(seq_out, [0x92, 0x01, 0x02]);
+
+        let mut map_out = Vec::new();
+        let mut se = Serializer::new(&mut map_out);
+        let mut map = MaybeUnknownLengthCompound {
+            compound: Some(UnknownLengthCompound::from(&se)),
+            se: &mut se,
+        };
+        SerializeMap::serialize_key(&mut map, &1u8).unwrap();
+        SerializeMap::serialize_value(&mut map, &2u8).unwrap();
+        SerializeMap::end(map).unwrap();
+        assert_eq!(map_out, [0x81, 0x01, 0x02]);
     }
 }
