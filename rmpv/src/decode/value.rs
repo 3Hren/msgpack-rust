@@ -200,7 +200,12 @@ fn read_value_inner<R>(rd: &mut R, depth: u16) -> Result<Value, Error> where R: 
             let (ty, vec) = read_ext_body(rd, len, depth)?;
             Value::Ext(ty, vec)
         },
-        Marker::Reserved => Value::Nil,
+        Marker::Reserved => {
+            return Err(Error::InvalidMarkerRead(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reserved marker 0xc1",
+            )));
+        },
     };
 
     Ok(val)

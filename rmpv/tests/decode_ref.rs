@@ -638,11 +638,21 @@ fn from_complex_value_using_cursor() {
 
 #[test]
 fn from_reserved() {
-    let buf = [0xc1];
+    use std::io::ErrorKind;
 
-    let mut rd = &buf[..];
+    for buf in [
+        &[0xc1][..],
+        &[0x91, 0xc1][..],
+        &[0x81, 0x01, 0xc1][..],
+    ] {
+        let mut rd = buf;
+        match read_value_ref(&mut rd) {
+            Err(Error::InvalidMarkerRead(err)) => assert_eq!(err.kind(), ErrorKind::InvalidData),
+            other => panic!("expected InvalidMarkerRead(InvalidData) for {buf:?}, got {other:?}"),
+        }
+    }
 
-    assert_eq!(ValueRef::Nil, read_value_ref(&mut rd).unwrap());
+    assert_eq!(ValueRef::Nil, read_value_ref(&mut &[0xc0][..]).unwrap());
 }
 
 #[test]

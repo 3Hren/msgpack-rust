@@ -401,3 +401,22 @@ fn invalid_buf_size_arr() {
         Err(e) => panic!("Unexpected error: {e}"),
     }
 }
+
+#[test]
+fn from_reserved_decode_value() {
+    use std::io::ErrorKind;
+
+    for buf in [
+        &[0xc1][..],
+        &[0x91, 0xc1][..],
+        &[0x81, 0x01, 0xc1][..],
+    ] {
+        let mut rd = buf;
+        match read_value(&mut rd) {
+            Err(Error::InvalidMarkerRead(err)) => assert_eq!(err.kind(), ErrorKind::InvalidData),
+            other => panic!("expected InvalidMarkerRead(InvalidData) for {buf:?}, got {other:?}"),
+        }
+    }
+
+    assert_eq!(Value::Nil, read_value(&mut &[0xc0][..]).unwrap());
+}
