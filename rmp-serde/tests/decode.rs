@@ -9,6 +9,38 @@ use rmp_serde::decode::{self, Error};
 use rmp_serde::{Deserializer, Raw, RawRef};
 
 #[test]
+fn ignored_value_stops_before_next_field() {
+    use de::IgnoredAny;
+    let buf = [
+        0x92, 0x81, 0xa1, b'x', 0x94, // tuple, map, key, array
+        0xc4, 2, 0xff, 0xff, // binary
+        0xd4, 1, 2, // fixext1
+        0xc7, 2, 1, 2, 3, // ext8
+        0xcd, 1, 2, // u16
+        42,
+    ];
+    // Option peeks at the marker before passing it to IgnoredAny.
+    type Pair = (Option<IgnoredAny>, u8);
+    assert_eq!(rmp_serde::from_slice::<Pair>(&buf).unwrap().1, 42);
+    assert_eq!(rmp_serde::from_read::<_, Pair>(&buf[..]).unwrap().1, 42);
+    for end in 1..buf.len() - 1 {
+        assert!(rmp_serde::from_slice::<IgnoredAny>(&buf[1..end]).is_err());
+    }
+    assert!(matches!(rmp_serde::from_slice::<IgnoredAny>(&[0xc1]), Err(Error::TypeMismatch(Marker::Reserved))));
+}
+
+#[test]
+fn ignored_value_respects_depth_limit() {
+    let buf = [0x91, 0x80];
+    let mut de = Deserializer::from_read_ref(&buf);
+    de.set_max_depth(2);
+    assert!(matches!(de::IgnoredAny::deserialize(&mut de), Err(Error::DepthLimitExceeded)));
+    let mut de = Deserializer::from_read_ref(&buf);
+    de.set_max_depth(3);
+    de::IgnoredAny::deserialize(&mut de).unwrap();
+}
+
+#[test]
 fn pass_nil() {
     let buf = [0xc0];
     let mut de = Deserializer::new(&buf[..]);
