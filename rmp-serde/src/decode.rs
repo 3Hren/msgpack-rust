@@ -527,6 +527,54 @@ fn any_num<'de, R: ReadSlice<'de>, V: Visitor<'de>>(rd: &mut R, visitor: V, mark
 }
 
 impl<'de, R: ReadSlice<'de>, C: SerializerConfig> Deserializer<R, C> {
+    // Skip strings as bytes and walk containers without Serde's sequence/map visitors.
+    // Use u64 so the keys and values of a Map32 both fit in the count.
+    fn skip_values(&mut self, count: u64, depth: u16) -> Result<(), Error> {
+        for _ in 0..count {
+            let marker = self.take_or_read_marker()?;
+            let children = match marker {
+                Marker::FixArray(n) => u64::from(n),
+                Marker::Array16 => u64::from(read_u16(&mut self.rd)?),
+                Marker::Array32 => u64::from(read_u32(&mut self.rd)?),
+                Marker::FixMap(n) => 2 * u64::from(n),
+                Marker::Map16 => 2 * u64::from(read_u16(&mut self.rd)?),
+                Marker::Map32 => 2 * u64::from(read_u32(&mut self.rd)?),
+                Marker::FixStr(n) => {
+                    read_bin_data(&mut self.rd, u32::from(n))?;
+                    continue;
+                },
+                Marker::Str8 | Marker::Bin8 | Marker::Str16 | Marker::Bin16 | Marker::Str32 | Marker::Bin32 => {
+                    let len = match marker {
+                        Marker::Str8 | Marker::Bin8 => u32::from(read_u8(&mut self.rd)?),
+                        Marker::Str16 | Marker::Bin16 => u32::from(read_u16(&mut self.rd)?),
+                        _ => read_u32(&mut self.rd)?,
+                    };
+                    read_bin_data(&mut self.rd, len)?;
+                    continue;
+                },
+                Marker::FixExt1 | Marker::FixExt2 | Marker::FixExt4 | Marker::FixExt8 |
+                Marker::FixExt16 | Marker::Ext8 | Marker::Ext16 | Marker::Ext32 => {
+                    let len = ext_len(&mut self.rd, marker)?;
+                    if depth <= 1 {
+                        return Err(Error::DepthLimitExceeded);
+                    }
+                    read_u8(&mut self.rd)?; // type tag
+                    read_bin_data(&mut self.rd, len)?;
+                    continue;
+                },
+                _ => {
+                    any_num(&mut self.rd, de::IgnoredAny, marker)?;
+                    continue;
+                },
+            };
+            if depth <= 1 {
+                return Err(Error::DepthLimitExceeded);
+            }
+            self.skip_values(children, depth - 1)?;
+        }
+        Ok(())
+    }
+
     fn any_inner<V: Visitor<'de>>(&mut self, visitor: V, allow_bytes: bool) -> Result<V::Value, Error> {
         let marker = self.take_or_read_marker()?;
         match marker {
@@ -750,7 +798,11 @@ impl<'de, R: ReadSlice<'de>, C: SerializerConfig> serde::Deserializer<'de> for &
     forward_to_deserialize_any! {
         bytes byte_buf unit
         map identifier str string char
-        ignored_any
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.skip_values(1, self.depth)?;
+        visitor.visit_unit()
     }
 
     fn deserialize_bool<V>(self, visitor: V) -> Result<V::Value, Self::Error> where V: Visitor<'de> {

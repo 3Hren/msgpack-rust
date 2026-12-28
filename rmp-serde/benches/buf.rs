@@ -7,6 +7,21 @@ use serde::{Deserialize, Serialize};
 use test::Bencher;
 
 #[bench]
+fn bench_ignored_fields(bencher: &mut Bencher) {
+    #[derive(Serialize)]
+    struct Entry<'a> {
+        name: &'a str,
+        bounds: (u64, u64),
+    }
+    let entries: Vec<_> = (0..1000).map(|i| Entry {
+        name: "abcdefghijklmnopqrstuvwxyz",
+        bounds: (i, i + 1000),
+    }).collect();
+    let buf = rmp_serde::to_vec_named(&(entries, 42u8)).unwrap();
+    bencher.iter(|| rmp_serde::from_slice::<(serde::de::IgnoredAny, u8)>(&buf).unwrap());
+}
+
+#[bench]
 fn bench_strings_1000(bencher: &mut Bencher) {
     bench_strings(bencher, 1000);
 }
