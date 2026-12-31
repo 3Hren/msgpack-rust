@@ -8,6 +8,19 @@ fn from_null_decode_value() {
 }
 
 #[test]
+fn reserved_marker_is_rejected() {
+    use std::io::ErrorKind;
+
+    for buf in [&[0xc1][..], &[0x91, 0xc1][..]] {
+        let err = read_value(&mut &buf[..]).unwrap_err();
+        match err {
+            Error::InvalidMarkerRead(err) => assert_eq!(ErrorKind::InvalidData, err.kind()),
+            other => panic!("expected InvalidMarkerRead, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn from_pfix_decode_value() {
     let buf = [0x1f];
     assert_eq!(Value::from(31), read_value(&mut &buf[..]).unwrap());
